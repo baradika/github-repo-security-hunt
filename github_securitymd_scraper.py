@@ -1,35 +1,3 @@
-#!/usr/bin/env python3
-"""
-README
-======
-
-Scan public GitHub repositories for recent, non-archived, high-star projects
-that contain an in-repo SECURITY.md file.
-
-Usage:
-    python github_securitymd_scraper.py scan \
-      --min-stars 500 \
-      --days 30 \
-      --language PHP \
-      --max-repos 250 \
-      --out results/security-md-repos \
-      --include-forks false \
-      --include-archived false \
-      --resume
-
-Behavior:
-    - Uses only official GitHub REST API endpoints.
-    - Does not clone repositories.
-    - Does not scrape HTML pages.
-    - Checks only repo-local SECURITY.md paths.
-    - Writes JSONL, CSV, and summary JSON outputs.
-    - Persists cache in .cache/github-security-md-scan/.
-
-Authentication:
-    - Set GITHUB_TOKEN for higher rate limits.
-    - Without a token the program still runs, but rate limits are much lower.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -43,7 +11,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 import requests
 
@@ -84,13 +52,11 @@ OUTPUT_FIELDS = [
 
 
 def log(message: str) -> None:
-    """Print a timestamped progress log line."""
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{timestamp}] {message}", file=sys.stderr, flush=True)
 
 
 def parse_bool(value: str) -> bool:
-    """Parse a human-readable boolean string."""
     normalized = value.strip().lower()
     if normalized in {"1", "true", "yes", "y"}:
         return True
@@ -100,22 +66,17 @@ def parse_bool(value: str) -> bool:
 
 
 def iso_now() -> str:
-    """Return the current UTC time in ISO-8601 format."""
     return datetime.now(UTC).replace(microsecond=0).isoformat()
 
 
 @dataclass(slots=True)
 class SecurityCheckResult:
-    """Resolved SECURITY.md metadata for a repository."""
-
     found: bool
     path: str | None
     html_url: str | None
 
 
 class CacheStore:
-    """Simple JSON file cache for search shards and SECURITY.md checks."""
-
     def __init__(self, root: Path) -> None:
         self.root = root
         self.search_dir = self.root / "search"
@@ -149,9 +110,9 @@ class CacheStore:
 
 
 class GitHubClient:
-    """GitHub REST API client with retry, pacing, and rate-limit handling."""
-
-    def __init__(self, token: str | None, delay_seconds: float = DEFAULT_DELAY_SECONDS) -> None:
+    def __init__(
+        self, token: str | None, delay_seconds: float = DEFAULT_DELAY_SECONDS
+    ) -> None:
         self.session = requests.Session()
         self.session.headers.update(
             {
@@ -184,8 +145,9 @@ class GitHubClient:
             log(f"Rate limit exhausted; sleeping for {wait_seconds}s until reset")
             time.sleep(wait_seconds)
 
-    def request(self, method: str, path: str, *, params: dict[str, Any] | None = None) -> requests.Response:
-        """Perform a GitHub API request with retries and rate-limit handling."""
+    def request(
+        self, method: str, path: str, *, params: dict[str, Any] | None = None
+    ) -> requests.Response:
         url = f"{API_BASE_URL}{path}"
         backoff = 1.0
         for attempt in range(1, MAX_RETRIES + 1):
@@ -213,7 +175,10 @@ class GitHubClient:
                     continue
 
                 sleep_seconds = backoff
-                if "secondary rate limit" in body.lower() or response.status_code == 429:
+                if (
+                    "secondary rate limit" in body.lower()
+                    or response.status_code == 429
+                ):
                     log(
                         "Secondary rate limit or throttling detected; "
                         f"sleeping {sleep_seconds:.1f}s before retry"
@@ -236,7 +201,6 @@ class GitHubClient:
         raise RuntimeError(f"exhausted retries for {method} {path}")
 
     def search_repositories(self, query: str, page: int, sort: str) -> dict[str, Any]:
-        """Search repositories through the GitHub search API."""
         response = self.request(
             "GET",
             "/search/repositories",
@@ -250,15 +214,14 @@ class GitHubClient:
         )
         return response.json()
 
-    def get_contents(self, owner: str, repo: str, content_path: str) -> requests.Response:
-        """Fetch repository content metadata for a specific path."""
+    def get_contents(
+        self, owner: str, repo: str, content_path: str
+    ) -> requests.Response:
         safe_path = "/".join(segment for segment in content_path.split("/") if segment)
         return self.request("GET", f"/repos/{owner}/{repo}/contents/{safe_path}")
 
 
 class GitHubSecurityScanner:
-    """Main scanner orchestration for search, verification, caching, and export."""
-
     def __init__(
         self,
         client: GitHubClient,
@@ -278,7 +241,9 @@ class GitHubSecurityScanner:
         self.cache = cache
         self.min_stars = min_stars
         self.days = days
-        self.languages = [language.strip() for language in languages if language.strip()]
+        self.languages = [
+            language.strip() for language in languages if language.strip()
+        ]
         self.max_repos = max_repos
         self.include_forks = include_forks
         self.include_archived = include_archived
@@ -292,13 +257,14 @@ class GitHubSecurityScanner:
         return cutoff.isoformat()
 
     def base_query(self, star_expr: str) -> str:
-        """Build the shared search query."""
         terms = [star_expr, f"pushed:>={self.pushed_since}", "is:public"]
         if self.languages:
             if len(self.languages) == 1:
                 terms.append(f"language:{self.languages[0]}")
             else:
-                language_expr = " ".join(f"language:{language}" for language in self.languages)
+                language_expr = " ".join(
+                    f"language:{language}" for language in self.languages
+                )
                 terms.append(f"({language_expr})")
         if not self.include_archived:
             terms.append("archived:false")
@@ -307,7 +273,6 @@ class GitHubSecurityScanner:
         return " ".join(terms)
 
     def shard_key(self, min_star: int | None, max_star: int | None) -> str:
-        """Stable cache key for a search shard."""
         parts = [
             f"minstars-{self.min_stars}",
             f"days-{self.days}",
@@ -323,7 +288,6 @@ class GitHubSecurityScanner:
         return full_name.replace("/", "__")
 
     def star_expression(self, min_star: int | None, max_star: int | None) -> str:
-        """Format the stars search filter for a shard."""
         lower_bound = self.min_stars + 1
         if min_star is not None:
             lower_bound = max(lower_bound, min_star)
@@ -332,7 +296,6 @@ class GitHubSecurityScanner:
         return f"stars:{lower_bound}..{max_star}"
 
     def discover_candidates(self) -> dict[str, dict[str, Any]]:
-        """Find candidate repositories using recursively sharded search queries."""
         candidates: dict[str, dict[str, Any]] = {}
         for min_star, max_star in self.initial_shards():
             shard_results = self.fetch_shard(min_star, max_star)
@@ -344,7 +307,6 @@ class GitHubSecurityScanner:
         return candidates
 
     def initial_shards(self) -> list[tuple[int | None, int | None]]:
-        """Return starting star shards, adjusted for the requested minimum stars."""
         shards: list[tuple[int | None, int | None]] = []
         for shard_min, shard_max in DEFAULT_STAR_SHARDS:
             if shard_max is not None and shard_max <= self.min_stars:
@@ -355,8 +317,9 @@ class GitHubSecurityScanner:
             shards.append((self.min_stars + 1, None))
         return shards
 
-    def fetch_shard(self, min_star: int | None, max_star: int | None) -> list[dict[str, Any]]:
-        """Fetch all repository items for a shard, splitting recursively if needed."""
+    def fetch_shard(
+        self, min_star: int | None, max_star: int | None
+    ) -> list[dict[str, Any]]:
         key = self.shard_key(min_star, max_star)
         if self.resume and not self.force_refresh:
             cached = self.cache.load_search(key)
@@ -368,7 +331,9 @@ class GitHubSecurityScanner:
                 return cached["items"]
 
         query = self.base_query(self.star_expression(min_star, max_star))
-        first_page = self.client.search_repositories(query=query, page=1, sort=self.sort)
+        first_page = self.client.search_repositories(
+            query=query, page=1, sort=self.sort
+        )
         total_count = int(first_page.get("total_count", 0))
         log(
             f"Shard {self.star_expression(min_star, max_star)} reports "
@@ -400,7 +365,9 @@ class GitHubSecurityScanner:
         items = list(first_page.get("items", []))
         max_pages = min((total_count + SEARCH_PAGE_SIZE - 1) // SEARCH_PAGE_SIZE, 10)
         for page in range(2, max_pages + 1):
-            payload = self.client.search_repositories(query=query, page=page, sort=self.sort)
+            payload = self.client.search_repositories(
+                query=query, page=page, sort=self.sort
+            )
             items.extend(payload.get("items", []))
             log(
                 f"Fetched page {page}/{max_pages} for shard "
@@ -422,7 +389,6 @@ class GitHubSecurityScanner:
     def split_range(
         self, min_star: int | None, max_star: int | None
     ) -> tuple[tuple[int | None, int | None], tuple[int | None, int | None]]:
-        """Split a star range into two smaller shards."""
         if min_star is None:
             min_star = self.min_stars + 1
         if max_star is None:
@@ -434,7 +400,6 @@ class GitHubSecurityScanner:
         return (min_star, midpoint), (midpoint + 1, max_star)
 
     def check_security_md(self, repo: dict[str, Any]) -> SecurityCheckResult:
-        """Check whether a repository contains SECURITY.md in approved locations."""
         full_name = repo["full_name"]
         cache_key = self.security_cache_key(full_name)
         if self.resume and not self.force_refresh:
@@ -492,7 +457,6 @@ class GitHubSecurityScanner:
 
 
 def repo_record(repo: dict[str, Any], security: SecurityCheckResult) -> dict[str, Any]:
-    """Normalize a repository payload into the output schema."""
     license_info = repo.get("license") or {}
     owner = repo.get("owner") or {}
     return {
@@ -518,29 +482,7 @@ def repo_record(repo: dict[str, Any], security: SecurityCheckResult) -> dict[str
     }
 
 
-def write_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> None:
-    """Write records to JSONL."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
-        for row in rows:
-            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
-
-
-def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
-    """Write records to CSV."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=OUTPUT_FIELDS)
-        writer.writeheader()
-        for row in rows:
-            normalized = row.copy()
-            normalized["topics"] = ",".join(row.get("topics", []))
-            writer.writerow(normalized)
-
-
 class IncrementalWriter:
-    """Append matched repositories as they are found and persist rolling summaries."""
-
     def __init__(self, out_base: Path) -> None:
         self.out_base = out_base
         self.jsonl_path = out_base.with_suffix(".jsonl")
@@ -559,7 +501,6 @@ class IncrementalWriter:
             writer.writeheader()
 
     def append_record(self, row: dict[str, Any]) -> None:
-        """Append one matching repository to JSONL and CSV."""
         with self.jsonl_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
 
@@ -570,11 +511,9 @@ class IncrementalWriter:
             writer.writerow(normalized)
 
     def write_summary(self, summary: dict[str, Any]) -> None:
-        """Persist the latest summary JSON."""
         self.summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
     def reset_outputs(self) -> None:
-        """Start a fresh output set for a new scan."""
         for path in (self.jsonl_path, self.csv_path, self.summary_path):
             if path.exists():
                 path.unlink()
@@ -590,7 +529,6 @@ def build_summary(
     api_requests: int,
     rate_limit: dict[str, Any],
 ) -> dict[str, Any]:
-    """Build summary metrics for the scan."""
     languages = Counter(row["language"] or "Unknown" for row in matched)
     owners = Counter(row["owner_login"] or "Unknown" for row in matched)
     return {
@@ -616,7 +554,6 @@ def build_summary(
 
 
 def print_summary(summary: dict[str, Any]) -> None:
-    """Emit a human-readable summary."""
     print()
     print("Scan summary")
     print(f"  Candidates scanned: {summary['total_candidate_repositories_scanned']}")
@@ -638,7 +575,6 @@ def print_summary(summary: dict[str, Any]) -> None:
 
 
 def run_scan(args: argparse.Namespace) -> int:
-    """Run the `scan` command."""
     token = os.getenv("GITHUB_TOKEN")
     if not token:
         log("GITHUB_TOKEN is not set; running unauthenticated with lower rate limits")
@@ -689,7 +625,7 @@ def run_scan(args: argparse.Namespace) -> int:
         log(f"[{processed}/{total}] Checking SECURITY.md in {full_name}")
         try:
             security = scanner.check_security_md(repo)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             log(f"Skipping {full_name} due to error: {exc}")
             continue
         processed_successfully += 1
@@ -735,15 +671,18 @@ def run_scan(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the CLI parser."""
     parser = argparse.ArgumentParser(
         description="Scan GitHub repositories for repo-local SECURITY.md files."
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     scan_parser = subparsers.add_parser("scan", help="Run the repository scan")
-    scan_parser.add_argument("--min-stars", type=int, default=500, help="Minimum star floor")
-    scan_parser.add_argument("--days", type=int, default=30, help="Recent push window in days")
+    scan_parser.add_argument(
+        "--min-stars", type=int, default=500, help="Minimum star floor"
+    )
+    scan_parser.add_argument(
+        "--days", type=int, default=30, help="Recent push window in days"
+    )
     scan_parser.add_argument(
         "--language",
         action="append",
@@ -805,7 +744,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    """CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args()
     return args.func(args)
